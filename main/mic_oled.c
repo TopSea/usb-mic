@@ -29,7 +29,7 @@
 #define I2S_PORT        I2S_NUM_0
 
 #define WAVE_POINTS                 128      // 屏幕宽度，每个 x 一个采样点
-#define WAVE_DIFF_DIV               200      // 一阶差分高通后的幅度→像素系数，越小越灵敏
+#define WAVE_DIFF_DIV               120      // 一阶差分高通后的幅度→像素系数，越小越灵敏
 
 // 根据 10ms 间隔计算每次读取的样本数/字节数 (48kHz * 10ms = 480 samples)
 #define MIC_INTERVAL_MS             10
@@ -45,7 +45,7 @@ static i2s_chan_handle_t rx_handle = NULL;
 // I2S 只由 i2s_capture_task 单一读取；USB 回调与 OLED 显示从这里取数据，互不争抢 I2S 锁
 static StreamBufferHandle_t s_usb_audio_buf = NULL;
 static portMUX_TYPE s_wave_mux = portMUX_INITIALIZER_UNLOCKED;
-static uint8_t wave_buf[WAVE_POINTS];
+static int8_t wave_buf[WAVE_POINTS];   // 带符号波形偏移，-31~+31
 
 u8g2_t u8g2;
 static const char *TAG = "MIC_WAVE";
@@ -189,37 +189,44 @@ static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void
 }
 
 /**
- * @brief 把最新一帧 32bit I2S 原始采样做一阶差分高通后归一化成 WAVE_POINTS 个波形高度
+ * @brief 把最新一帧 32bit I2S 原始采样做一阶差分高通后归一化成 WAVE_POINTS 个带符号波形点
  * 仅由 i2s_capture_task 调用，更新后通过临界区发布快照给显示任务。
- * 差分 |s[i] - s[i-1]| 抑制风扇/电流等低频稳态噪声，保留键盘敲击的高频边沿。
+ * 差分 s[i] - s[i-1] 抑制风扇/电流等低频稳态噪声，保留键盘敲击的高频边沿；
+ * 每列取幅度最大的带符号差分（避免列内正负抵消），由 display_task 连成连续折线。
  */
 static void update_waveform(const int32_t *raw, int n)
 {
-    uint8_t local[WAVE_POINTS];
+    int8_t local[WAVE_POINTS];
+    int32_t level[WAVE_POINTS];
     int32_t prev = (n > 0) ? (raw[0] >> 11) : 0;
 
+    // 每列取 |d| 最大的带符号差分，保留高频敲击的振荡相位
     for (int x = 0; x < WAVE_POINTS; x++) {
         int begin = (x * n) / WAVE_POINTS;
         int end = ((x + 1) * n) / WAVE_POINTS;
         if (end <= begin) {
             end = begin + 1;
         }
-        uint32_t peak = 0;
+        int32_t best = 0;
+        uint32_t best_mag = 0;
         for (int i = begin; i < end && i < n; i++) {
             int32_t s = raw[i] >> 11;  // INMP441 有效数据在高位
             int32_t d = s - prev;
             prev = s;
             uint32_t mag = (d < 0) ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
-            if (mag > peak) {
-                peak = mag;
+            if (mag > best_mag) {
+                best_mag = mag;
+                best = d;
             }
         }
+        level[x] = best;
+    }
 
-        // 映射到 0~31 像素高度，系数按环境噪声调整
-        int h = (int)(peak / WAVE_DIFF_DIV) - 2;
-        if (h > 31) h = 31;
-        if (h < 0) h = 0;
-        local[x] = (uint8_t)h;
+    for (int x = 0; x < WAVE_POINTS; x++) {
+        int v = level[x] / WAVE_DIFF_DIV;
+        if (v > 31) v = 31;
+        if (v < -31) v = -31;
+        local[x] = (int8_t)v;
     }
 
     portENTER_CRITICAL(&s_wave_mux);
@@ -266,22 +273,20 @@ static void i2s_capture_task(void *arg)
     }
 }
 
-// 在屏幕上画波形：以屏幕中线为基准，上下对称画柱状/折线
+// 在屏幕上画波形：把相邻点连成连续折线（示波器风格）
 static void draw_waveform(void)
 {
-    uint8_t local[WAVE_POINTS];
+    int8_t local[WAVE_POINTS];
     portENTER_CRITICAL(&s_wave_mux);
     memcpy(local, wave_buf, sizeof(local));
     portEXIT_CRITICAL(&s_wave_mux);
 
     u8g2_ClearBuffer(&u8g2);
     const int mid = 32;  // 128x64 屏幕中线
+    u8g2_DrawHLine(&u8g2, 0, mid, WAVE_POINTS);  // 中线参考
 
-    for (int x = 0; x < WAVE_POINTS; x++) {
-        int h = local[x];  // 0~31 作为上下半幅高度，占满 64 行
-        if (h > 0) {
-            u8g2_DrawVLine(&u8g2, x, mid - h, h * 2 + 1);
-        }
+    for (int x = 1; x < WAVE_POINTS; x++) {
+        u8g2_DrawLine(&u8g2, x - 1, mid - local[x - 1], x, mid - local[x]);
     }
 
     u8g2_SendBuffer(&u8g2);
