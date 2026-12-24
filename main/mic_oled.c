@@ -29,6 +29,7 @@
 #define I2S_PORT        I2S_NUM_0
 
 #define WAVE_POINTS                 128      // 屏幕宽度，每个 x 一个采样点
+#define WAVE_DIFF_DIV               200      // 一阶差分高通后的幅度→像素系数，越小越灵敏
 
 // 根据 10ms 间隔计算每次读取的样本数/字节数 (48kHz * 10ms = 480 samples)
 #define MIC_INTERVAL_MS             10
@@ -188,12 +189,14 @@ static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void
 }
 
 /**
- * @brief 把最新一帧 32bit I2S 原始采样归一化成 WAVE_POINTS 个波形高度
+ * @brief 把最新一帧 32bit I2S 原始采样做一阶差分高通后归一化成 WAVE_POINTS 个波形高度
  * 仅由 i2s_capture_task 调用，更新后通过临界区发布快照给显示任务。
+ * 差分 |s[i] - s[i-1]| 抑制风扇/电流等低频稳态噪声，保留键盘敲击的高频边沿。
  */
 static void update_waveform(const int32_t *raw, int n)
 {
     uint8_t local[WAVE_POINTS];
+    int32_t prev = (n > 0) ? (raw[0] >> 11) : 0;
 
     for (int x = 0; x < WAVE_POINTS; x++) {
         int begin = (x * n) / WAVE_POINTS;
@@ -204,14 +207,16 @@ static void update_waveform(const int32_t *raw, int n)
         uint32_t peak = 0;
         for (int i = begin; i < end && i < n; i++) {
             int32_t s = raw[i] >> 11;  // INMP441 有效数据在高位
-            uint32_t mag = (s < 0) ? (uint32_t)(-(int64_t)s) : (uint32_t)s;
+            int32_t d = s - prev;
+            prev = s;
+            uint32_t mag = (d < 0) ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
             if (mag > peak) {
                 peak = mag;
             }
         }
 
         // 映射到 0~31 像素高度，系数按环境噪声调整
-        int h = (int)(peak / 2000) - 2;
+        int h = (int)(peak / WAVE_DIFF_DIV) - 2;
         if (h > 31) h = 31;
         if (h < 0) h = 0;
         local[x] = (uint8_t)h;
@@ -273,7 +278,7 @@ static void draw_waveform(void)
     const int mid = 32;  // 128x64 屏幕中线
 
     for (int x = 0; x < WAVE_POINTS; x++) {
-        int h = local[x] / 2;
+        int h = local[x];  // 0~31 作为上下半幅高度，占满 64 行
         if (h > 0) {
             u8g2_DrawVLine(&u8g2, x, mid - h, h * 2 + 1);
         }
