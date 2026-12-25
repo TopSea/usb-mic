@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
@@ -11,6 +12,9 @@
 #include "u8g2.h"
 #include "esp_log.h"
 #include "usb_device_uac.h"
+#include "rog_logo.h"
+#include "oled_config.h"
+#include "web_server.h"
 
 // ==================== 配置区 ====================
 #define I2C_MASTER_SCL_IO           GPIO_NUM_9
@@ -28,9 +32,6 @@
 #define I2S_DIN_PIN     GPIO_NUM_6
 #define I2S_PORT        I2S_NUM_0
 
-#define WAVE_POINTS                 128      // 屏幕宽度，每个 x 一个采样点
-#define WAVE_DIFF_DIV               120      // 一阶差分高通后的幅度→像素系数，越小越灵敏
-
 // 根据 10ms 间隔计算每次读取的样本数/字节数 (48kHz * 10ms = 480 samples)
 #define MIC_INTERVAL_MS             10
 #define USB_CHUNK_SAMPLES           (SAMPLE_RATE / 1000 * MIC_INTERVAL_MS)        // 480
@@ -45,7 +46,7 @@ static i2s_chan_handle_t rx_handle = NULL;
 // I2S 只由 i2s_capture_task 单一读取；USB 回调与 OLED 显示从这里取数据，互不争抢 I2S 锁
 static StreamBufferHandle_t s_usb_audio_buf = NULL;
 static portMUX_TYPE s_wave_mux = portMUX_INITIALIZER_UNLOCKED;
-static int8_t wave_buf[WAVE_POINTS];   // 带符号波形偏移，-31~+31
+static uint8_t s_wave_level = 0;       // 当前波形幅度（0~31），由采集任务更新、显示任务读取
 
 u8g2_t u8g2;
 static const char *TAG = "MIC_WAVE";
@@ -189,48 +190,32 @@ static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void
 }
 
 /**
- * @brief 把最新一帧 32bit I2S 原始采样做一阶差分高通后归一化成 WAVE_POINTS 个带符号波形点
- * 仅由 i2s_capture_task 调用，更新后通过临界区发布快照给显示任务。
- * 差分 s[i] - s[i-1] 抑制风扇/电流等低频稳态噪声，保留键盘敲击的高频边沿；
- * 每列取幅度最大的带符号差分（避免列内正负抵消），由 display_task 连成连续折线。
+ * @brief 根据一帧 PCM 计算波形幅度
+ * 仅由 i2s_capture_task 调用，更新后通过临界区发布给显示任务。
+ * 一阶差分 |s[i] - s[i-1]| 抑制低频稳态环境噪声，帧内取均值避免毛刺；
+ * 幅度平滑（快升慢降）由显示任务在做 LOGO 亮度填充时统一完成。
  */
 static void update_waveform(const int32_t *raw, int n)
 {
-    int8_t local[WAVE_POINTS];
-    int32_t level[WAVE_POINTS];
+    oled_config_t cfg;
+    oled_config_get(&cfg);
+
     int32_t prev = (n > 0) ? (raw[0] >> 11) : 0;
+    uint64_t sum = 0;
 
-    // 每列取 |d| 最大的带符号差分，保留高频敲击的振荡相位
-    for (int x = 0; x < WAVE_POINTS; x++) {
-        int begin = (x * n) / WAVE_POINTS;
-        int end = ((x + 1) * n) / WAVE_POINTS;
-        if (end <= begin) {
-            end = begin + 1;
-        }
-        int32_t best = 0;
-        uint32_t best_mag = 0;
-        for (int i = begin; i < end && i < n; i++) {
-            int32_t s = raw[i] >> 11;  // INMP441 有效数据在高位
-            int32_t d = s - prev;
-            prev = s;
-            uint32_t mag = (d < 0) ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
-            if (mag > best_mag) {
-                best_mag = mag;
-                best = d;
-            }
-        }
-        level[x] = best;
+    for (int i = 0; i < n; i++) {
+        int32_t s = raw[i] >> 11;  // INMP441 有效数据在高位
+        int32_t d = s - prev;
+        prev = s;
+        sum += (d < 0) ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
     }
 
-    for (int x = 0; x < WAVE_POINTS; x++) {
-        int v = level[x] / WAVE_DIFF_DIV;
-        if (v > 31) v = 31;
-        if (v < -31) v = -31;
-        local[x] = (int8_t)v;
-    }
+    int h = (n > 0) ? (int)((sum / (uint64_t)n) / cfg.wave_diff_div) - 2 : 0;
+    if (h > 31) h = 31;
+    if (h < 0) h = 0;
 
     portENTER_CRITICAL(&s_wave_mux);
-    memcpy(wave_buf, local, sizeof(local));
+    s_wave_level = (uint8_t)h;
     portEXIT_CRITICAL(&s_wave_mux);
 }
 
@@ -273,20 +258,118 @@ static void i2s_capture_task(void *arg)
     }
 }
 
-// 在屏幕上画波形：把相邻点连成连续折线（示波器风格）
-static void draw_waveform(void)
+// 8x8 有序抖动矩阵（Bayer），在单色 OLED 上用像素密度模拟灰度亮度
+static const uint8_t s_bayer8[64] = {
+     0, 32,  8, 40,  2, 34, 10, 42,
+    48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44,  4, 36, 14, 46,  6, 38,
+    60, 28, 52, 20, 62, 30, 54, 22,
+     3, 35, 11, 43,  1, 33,  9, 41,
+    51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47,  7, 39, 13, 45,  5, 37,
+    63, 31, 55, 23, 61, 29, 53, 21,
+};
+
+// 当前效果下，距扩散起点的最大距离（Q8，1px = 256）
+static int effect_max_dist_q8(uint8_t effect)
 {
-    int8_t local[WAVE_POINTS];
+    switch (effect) {
+    case OLED_EFFECT_BOTTOM_UP:
+    case OLED_EFFECT_TOP_DOWN:
+        return (OLED_MASK_H - 1) * 256;
+    case OLED_EFFECT_LEFT_OUT:
+    case OLED_EFFECT_RIGHT_OUT:
+        return (OLED_MASK_W - 1) * 256;
+    case OLED_EFFECT_CENTER_VERTICAL:
+        return (OLED_MASK_H - 1) * 128;
+    case OLED_EFFECT_CENTER_HORIZONTAL:
+        return (OLED_MASK_W - 1) * 128;
+    case OLED_EFFECT_CENTER_RADIAL:
+    default:
+        // 曼哈顿距离：中心到四角 (39.5 + 29.5) px
+        return ((OLED_MASK_W - 1) + (OLED_MASK_H - 1)) * 128;
+    }
+}
+
+// 当前像素距扩散起点的距离（Q8），0 表示最先亮起
+static int effect_dist_q8(uint8_t effect, int x, int y)
+{
+    switch (effect) {
+    case OLED_EFFECT_BOTTOM_UP:
+        return (OLED_MASK_H - 1 - y) * 256;
+    case OLED_EFFECT_TOP_DOWN:
+        return y * 256;
+    case OLED_EFFECT_LEFT_OUT:
+        return x * 256;
+    case OLED_EFFECT_RIGHT_OUT:
+        return (OLED_MASK_W - 1 - x) * 256;
+    case OLED_EFFECT_CENTER_VERTICAL:
+        return abs(2 * y - (OLED_MASK_H - 1)) * 128;
+    case OLED_EFFECT_CENTER_HORIZONTAL:
+        return abs(2 * x - (OLED_MASK_W - 1)) * 128;
+    case OLED_EFFECT_CENTER_RADIAL:
+    default:
+        return (abs(2 * x - (OLED_MASK_W - 1)) +
+                abs(2 * y - (OLED_MASK_H - 1))) * 128;
+    }
+}
+
+/**
+ * @brief 只绘制图形掩模：静音时低亮度常亮，录到声音后按所选扩散效果从起点慢慢变亮
+ * 所有像素都受当前掩模（默认 ROG LOGO 或用户上传图片）约束，掩模外不显示任何内容。
+ */
+static void draw_logo(void)
+{
+    oled_config_t cfg;
+    const uint8_t *mask;
+    oled_display_snapshot(&cfg, &mask);
+
     portENTER_CRITICAL(&s_wave_mux);
-    memcpy(local, wave_buf, sizeof(local));
+    uint8_t amp = s_wave_level;
     portEXIT_CRITICAL(&s_wave_mux);
 
-    u8g2_ClearBuffer(&u8g2);
-    const int mid = 32;  // 128x64 屏幕中线
-    u8g2_DrawHLine(&u8g2, 0, mid, WAVE_POINTS);  // 中线参考
+    const int edge_q8 = (int)cfg.fill_edge * 256;
+    const int max_dist_q8 = effect_max_dist_q8(cfg.effect);
+    // 波形幅度映射到扩散距离（Q8 固定点），快升慢降形成“慢慢变亮/缓缓回落”
+    uint32_t target = ((uint32_t)amp * (max_dist_q8 + edge_q8)) / 31;
+    static uint32_t s_fill_q8 = 0;
+    if (oled_consume_effect_reset()) {
+        s_fill_q8 = 0;
+    }
+    if (target > s_fill_q8) {
+        s_fill_q8 += (target - s_fill_q8) * cfg.attack_percent / 100;
+    } else {
+        s_fill_q8 -= (s_fill_q8 - target) * cfg.decay_percent / 100;
+    }
 
-    for (int x = 1; x < WAVE_POINTS; x++) {
-        u8g2_DrawLine(&u8g2, x - 1, mid - local[x - 1], x, mid - local[x]);
+    u8g2_ClearBuffer(&u8g2);
+    // SSD1306 页缓冲：每 8 行一页，每页 128 字节，字节内 bit0 为顶部行
+    uint8_t *fb = u8g2_GetBufferPtr(&u8g2);
+    const int dim = cfg.dim_level;
+    const int span = 255 - dim;
+
+    for (int y = 0; y < OLED_MASK_H; y++) {
+        const uint8_t *ink_row = &mask[y * OLED_MASK_W];
+        const uint8_t *bayer_row = &s_bayer8[(y & 7) * 8];
+        const int page_base = ((ROG_LOGO_Y + y) >> 3) * 128;
+        const uint8_t bit = (uint8_t)(1U << ((ROG_LOGO_Y + y) & 7));
+
+        for (int x = 0; x < OLED_MASK_W; x++) {
+            uint8_t ink = ink_row[x];
+            if (ink == 0) {
+                continue;  // 掩模外保持熄灭
+            }
+            int fill_q8 = (int)s_fill_q8 - effect_dist_q8(cfg.effect, x, y);
+            if (fill_q8 > edge_q8) fill_q8 = edge_q8;
+            if (fill_q8 < 0) fill_q8 = 0;
+            int bright = dim + (span * fill_q8) / edge_q8;
+
+            uint8_t threshold = (uint8_t)(bayer_row[x & 7] << 2);  // 0..252
+            if (((bright * ink) >> 8) <= threshold) {
+                continue;
+            }
+            fb[page_base + ROG_LOGO_X + x] |= bit;
+        }
     }
 
     u8g2_SendBuffer(&u8g2);
@@ -296,7 +379,7 @@ static void display_task(void *arg)
 {
     (void)arg;
     while (1) {
-        draw_waveform();
+        draw_logo();
         vTaskDelay(pdMS_TO_TICKS(20));  // 约 50fps，可调
     }
 }
@@ -305,6 +388,7 @@ static void display_task(void *arg)
 void app_main(void)
 {
     ESP_LOGI(TAG, "Starting USB Microphone...");
+    oled_config_init();
 
     // 1. 配置 I2S（新版 API）
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_PORT, I2S_ROLE_MASTER);
@@ -338,7 +422,7 @@ void app_main(void)
     // 2. 创建 USB 音频共享缓冲与单一 I2S 采集任务
     s_usb_audio_buf = xStreamBufferCreate(USB_AUDIO_BUF_SIZE, 1);
     ESP_ERROR_CHECK(s_usb_audio_buf == NULL ? ESP_ERR_NO_MEM : ESP_OK);
-    memset(wave_buf, 0, sizeof(wave_buf));
+    s_wave_level = 0;
 
     BaseType_t ret = xTaskCreate(i2s_capture_task, "i2s_capture", 4096, NULL, 4, NULL);
     ESP_ERROR_CHECK(ret == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
@@ -357,6 +441,9 @@ void app_main(void)
 
     ret = xTaskCreate(display_task, "oled_display", 4096, NULL, 2, NULL);
     ESP_ERROR_CHECK(ret == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+
+    // 5. 启动 Wi-Fi 热点与内嵌配置网页
+    web_server_start();
 
     ESP_LOGI(TAG, "USB Microphone ready. Plug into PC native USB port.");
 }
