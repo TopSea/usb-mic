@@ -12,6 +12,7 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_log.h"
+#include "mdns.h"
 #include "nvs.h"
 #include "wifi_manager.h"
 
@@ -32,6 +33,7 @@ static esp_netif_t *s_sta_netif = NULL;
 static SemaphoreHandle_t s_retry_sem = NULL;
 static esp_event_handler_instance_t s_wifi_evt = NULL;
 static esp_event_handler_instance_t s_ip_evt = NULL;
+static bool s_mdns_running = false;
 
 static bool s_ap_mode = true;
 static char s_sta_ssid[33] = {0};
@@ -164,6 +166,41 @@ static int b64_decode(const char *src, char *out, int out_max)
     return n;
 }
 
+// ---------------- mDNS ----------------
+
+// STA 拿到 IP 后广播 usb-mic-logo.local 与 _http._tcp 服务，便于在同一局域网免记 IP 访问
+static void mdns_start(void)
+{
+    if (s_mdns_running) {
+        return;
+    }
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS init failed: %s", esp_err_to_name(err));
+        return;
+    }
+    s_mdns_running = true;
+
+    err = mdns_hostname_set(WIFI_HOSTNAME);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS hostname set failed: %s", esp_err_to_name(err));
+    }
+    mdns_instance_name_set("USB MIC OLED");
+    err = mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS service add failed: %s", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "mDNS advertised: http://%s.local", WIFI_HOSTNAME);
+}
+
+static void mdns_stop(void)
+{
+    if (s_mdns_running) {
+        mdns_free();
+        s_mdns_running = false;
+    }
+}
+
 // ---------------- 事件处理 ----------------
 
 static void retry_task(void *arg)
@@ -199,8 +236,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
-        ESP_LOGI(TAG, "STA connected. Web console: http://" IPSTR, IP2STR(&ev->ip_info.ip));
+        ESP_LOGI(TAG, "STA connected. Web console: http://" IPSTR " or http://%s.local",
+                 IP2STR(&ev->ip_info.ip), WIFI_HOSTNAME);
         snprintf(s_current_ssid, sizeof(s_current_ssid), "%s", s_sta_ssid);
+        mdns_start();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        mdns_stop();
     }
 }
 
@@ -259,7 +300,7 @@ void wifi_manager_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                          &wifi_event_handler, NULL, &s_wifi_evt));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID,
                                                          &wifi_event_handler, NULL, &s_ip_evt));
 
     s_retry_sem = xSemaphoreCreateBinary();
@@ -277,6 +318,7 @@ void wifi_manager_start(void)
         configure_sta(&cfg, s_sta_ssid, sta_pass);
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
+        ESP_ERROR_CHECK(esp_netif_set_default_netif(s_sta_netif));
         ESP_ERROR_CHECK(esp_wifi_start());
         snprintf(s_current_ssid, sizeof(s_current_ssid), "%s", s_sta_ssid);
         ESP_LOGI(TAG, "STA mode: connecting to router '%s' (console http://%s.local)",

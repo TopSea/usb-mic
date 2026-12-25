@@ -9,6 +9,16 @@ dependencies:
       registry_url: https://components.espressif.com
       type: service
     version: 1.4.1
+  espressif/mdns:
+    component_hash: 29c9a54a0ac5bc47ef6bc6fad0e25562e93e4daba858a9742b7a8e3c3077503f
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.16.1
   espressif/tinyusb:
     component_hash: a40b7f67df6ac254a4afd96c6401cc56f2059ae747d6d7e66b568bca53ad0edc
     dependencies:
@@ -64,8 +74,9 @@ dependencies:
       type: service
     version: 0.1.5
 direct_dependencies:
+- espressif/mdns
 - espressif/usb_device_uac
 - nixy4/u8g2
-manifest_hash: d27c1f83a1b67b938e7ca83929a2fd920881671e006bcba6159cc026bd351a77
+manifest_hash: faa49eed0520c78b50ee532c56e05d004201f994fd376129c78be5f2133b59d3
 target: esp32s3
 version: 2.0.0
