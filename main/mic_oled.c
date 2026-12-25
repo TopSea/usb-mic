@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include "usb_device_uac.h"
 #include "oled_config.h"
+#include "wifi_manager.h"
 #include "web_server.h"
 
 // ==================== 配置区 ====================
@@ -352,11 +353,44 @@ static void draw_logo(void)
     u8g2_SendBuffer(&u8g2);
 }
 
+// 开机 8 秒在 OLED 上短暂显示配网/控制台信息，随后切回纯 LOGO 显示
+#define BOOT_INFO_MS                8000
+
+static void draw_boot_info(void)
+{
+    char l1[32], l2[32], l3[32];
+    const char *pw = wifi_manager_get_console_password();
+    if (wifi_manager_is_ap_mode()) {
+        snprintf(l1, sizeof(l1), "%s", WIFI_AP_SSID);
+        snprintf(l2, sizeof(l2), "PASS: %s", pw);
+        snprintf(l3, sizeof(l3), "192.168.4.1");
+    } else {
+        const char *ssid = wifi_manager_get_ssid();
+        char ip[32];
+        wifi_manager_get_ip(ip, sizeof(ip));
+        snprintf(l1, sizeof(l1), "STA: %.14s", ssid ? ssid : "");
+        snprintf(l2, sizeof(l2), "PASS: %s", pw);
+        snprintf(l3, sizeof(l3), "http://%.20s", ip);
+    }
+
+    u8g2_ClearBuffer(&u8g2);
+    u8g2_SetFont(&u8g2, u8g2_font_6x10_tf);
+    u8g2_DrawStr(&u8g2, 8, 15, l1);
+    u8g2_DrawStr(&u8g2, 8, 36, l2);
+    u8g2_DrawStr(&u8g2, 8, 57, l3);
+    u8g2_SendBuffer(&u8g2);
+}
+
 static void display_task(void *arg)
 {
     (void)arg;
+    TickType_t start = xTaskGetTickCount();
     while (1) {
-        draw_logo();
+        if (xTaskGetTickCount() - start < pdMS_TO_TICKS(BOOT_INFO_MS)) {
+            draw_boot_info();
+        } else {
+            draw_logo();
+        }
         vTaskDelay(pdMS_TO_TICKS(20));  // 约 50fps，可调
     }
 }
@@ -366,6 +400,7 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "Starting USB Microphone...");
     oled_config_init();
+    wifi_manager_start();
 
     // 1. 配置 I2S（新版 API）
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_PORT, I2S_ROLE_MASTER);

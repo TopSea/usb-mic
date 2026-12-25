@@ -1,22 +1,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include "esp_wifi.h"
-#include "esp_wifi_default.h"
-#include "esp_event.h"
-#include "esp_log.h"
+#include <ctype.h>
 #include "esp_http_server.h"
+#include "esp_log.h"
 #include "cJSON.h"
 #include "oled_config.h"
+#include "wifi_manager.h"
 #include "web_page.h"
 #include "web_server.h"
 
-#define WIFI_AP_SSID        "USB-MIC-LOGO"
-#define CONFIG_BODY_MAX     1024
+#define CONFIG_BODY_MAX     512
+#define WIFI_BODY_MAX       256
+#define AUTH_REALM          "Basic realm=\"USB MIC OLED\", charset=\"UTF-8\""
 
 static const char *TAG = "OLED_WEB";
 static httpd_handle_t s_httpd = NULL;
-static uint8_t s_upload_buf[OLED_MASK_SIZE + 1];
+static uint8_t s_upload_buf[OLED_MASK_SIZE];
 
 static void send_json(httpd_req_t *r, const char *json)
 {
@@ -42,6 +42,26 @@ static esp_err_t read_body(httpd_req_t *r, char *buf, size_t buf_size)
     return ESP_OK;
 }
 
+// 所有接口统一鉴权 + 安全响应头
+static esp_err_t auth_gate(httpd_req_t *r)
+{
+    httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(r, "X-Content-Type-Options", "nosniff");
+    httpd_resp_set_hdr(r, "X-Frame-Options", "DENY");
+    httpd_resp_set_hdr(r, "Referrer-Policy", "no-referrer");
+
+    char hdr[160];
+    if (httpd_req_get_hdr_value_str(r, "Authorization", hdr, sizeof(hdr)) != ESP_OK ||
+        !wifi_manager_auth_ok(hdr)) {
+        httpd_resp_set_status(r, "401 Unauthorized");
+        httpd_resp_set_hdr(r, "WWW-Authenticate", AUTH_REALM);
+        return httpd_resp_send(r, "Unauthorized", HTTPD_RESP_USE_STRLEN);
+    }
+
+    esp_err_t (*real_handler)(httpd_req_t *) = (esp_err_t (*)(httpd_req_t *))r->user_ctx;
+    return real_handler(r);
+}
+
 static esp_err_t root_get_handler(httpd_req_t *r)
 {
     httpd_resp_set_type(r, "text/html; charset=utf-8");
@@ -53,6 +73,9 @@ static esp_err_t config_get_handler(httpd_req_t *r)
     oled_config_t cfg;
     oled_config_get(&cfg);
 
+    char ip[32];
+    wifi_manager_get_ip(ip, sizeof(ip));
+
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "wave_diff_div", cfg.wave_diff_div);
     cJSON_AddNumberToObject(root, "dim_level", cfg.dim_level);
@@ -62,13 +85,30 @@ static esp_err_t config_get_handler(httpd_req_t *r)
     cJSON_AddNumberToObject(root, "effect", cfg.effect);
     cJSON_AddStringToObject(root, "effect_name", oled_effect_name(cfg.effect));
     cJSON_AddNumberToObject(root, "use_custom_mask", cfg.use_custom_mask);
-    cJSON_AddStringToObject(root, "ssid", WIFI_AP_SSID);
+    cJSON_AddBoolToObject(root, "ap_mode", wifi_manager_is_ap_mode());
+    cJSON_AddStringToObject(root, "wifi_ssid", wifi_manager_get_ssid());
+    cJSON_AddStringToObject(root, "ip", ip);
+    cJSON_AddStringToObject(root, "hostname", WIFI_HOSTNAME);
 
     char *json = cJSON_PrintUnformatted(root);
     send_json(r, json ? json : "{}");
     free(json);
     cJSON_Delete(root);
     return ESP_OK;
+}
+
+static bool get_int_field(cJSON *root, const char *name, int *out, int lo, int hi)
+{
+    cJSON *it = cJSON_GetObjectItem(root, name);
+    if (!cJSON_IsNumber(it)) {
+        return false;
+    }
+    double v = it->valuedouble;
+    if (v < lo || v > hi || v != (double)(int)v) {
+        return false;
+    }
+    *out = (int)v;
+    return true;
 }
 
 static esp_err_t config_post_handler(httpd_req_t *r)
@@ -84,34 +124,46 @@ static esp_err_t config_post_handler(httpd_req_t *r)
     }
 
     cJSON *root = cJSON_Parse(body);
-    if (root == NULL) {
+    if (root == NULL || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
         httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "invalid json");
         return ESP_OK;
     }
 
     oled_config_t cfg;
     oled_config_get(&cfg);
-    cJSON *item;
-    if ((item = cJSON_GetObjectItem(root, "wave_diff_div")) && cJSON_IsNumber(item)) {
-        cfg.wave_diff_div = (uint16_t)item->valuedouble;
+    int v;
+    bool ok = true;
+    if (cJSON_HasObjectItem(root, "wave_diff_div")) {
+        ok &= get_int_field(root, "wave_diff_div", &v, 2, 500);
+        if (ok) cfg.wave_diff_div = (uint16_t)v;
     }
-    if ((item = cJSON_GetObjectItem(root, "dim_level")) && cJSON_IsNumber(item)) {
-        cfg.dim_level = (uint8_t)item->valuedouble;
+    if (cJSON_HasObjectItem(root, "dim_level")) {
+        ok &= get_int_field(root, "dim_level", &v, 0, 255);
+        if (ok) cfg.dim_level = (uint8_t)v;
     }
-    if ((item = cJSON_GetObjectItem(root, "fill_edge")) && cJSON_IsNumber(item)) {
-        cfg.fill_edge = (uint8_t)item->valuedouble;
+    if (cJSON_HasObjectItem(root, "fill_edge")) {
+        ok &= get_int_field(root, "fill_edge", &v, 1, 64);
+        if (ok) cfg.fill_edge = (uint8_t)v;
     }
-    if ((item = cJSON_GetObjectItem(root, "attack_percent")) && cJSON_IsNumber(item)) {
-        cfg.attack_percent = (uint8_t)item->valuedouble;
+    if (cJSON_HasObjectItem(root, "attack_percent")) {
+        ok &= get_int_field(root, "attack_percent", &v, 1, 100);
+        if (ok) cfg.attack_percent = (uint8_t)v;
     }
-    if ((item = cJSON_GetObjectItem(root, "decay_percent")) && cJSON_IsNumber(item)) {
-        cfg.decay_percent = (uint8_t)item->valuedouble;
+    if (cJSON_HasObjectItem(root, "decay_percent")) {
+        ok &= get_int_field(root, "decay_percent", &v, 1, 100);
+        if (ok) cfg.decay_percent = (uint8_t)v;
     }
-    if ((item = cJSON_GetObjectItem(root, "effect")) && cJSON_IsNumber(item)) {
-        cfg.effect = (uint8_t)item->valuedouble;
+    if (cJSON_HasObjectItem(root, "effect")) {
+        ok &= get_int_field(root, "effect", &v, 0, OLED_EFFECT_COUNT - 1);
+        if (ok) cfg.effect = (uint8_t)v;
     }
     cJSON_Delete(root);
 
+    if (!ok) {
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "parameter out of range");
+        return ESP_OK;
+    }
     esp_err_t err = oled_config_set(&cfg);
     send_json(r, err == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false}");
     return ESP_OK;
@@ -130,7 +182,7 @@ static esp_err_t mask_get_handler(httpd_req_t *r)
 static esp_err_t upload_post_handler(httpd_req_t *r)
 {
     if (r->content_len != OLED_MASK_SIZE) {
-        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "mask must be 80x60 bytes");
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "mask must be 128x64 (8192) bytes");
         return ESP_OK;
     }
     if (read_body(r, (char *)s_upload_buf, OLED_MASK_SIZE) != ESP_OK) {
@@ -156,46 +208,137 @@ static esp_err_t reset_post_handler(httpd_req_t *r)
     return ESP_OK;
 }
 
+static esp_err_t wifi_scan_handler(httpd_req_t *r)
+{
+    if (!wifi_manager_is_ap_mode()) {
+        httpd_resp_send_err(r, HTTPD_403_FORBIDDEN, "scan only in setup mode");
+        return ESP_OK;
+    }
+    static wifi_ap_record_t records[20];
+    uint16_t count = 0;
+    esp_err_t err = wifi_manager_scan(records, &count);
+    if (err != ESP_OK) {
+        char body[96];
+        snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\"}", esp_err_to_name(err));
+        send_json(r, body);
+        return ESP_OK;
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON *arr = cJSON_AddArrayToObject(root, "aps");
+    for (uint16_t i = 0; i < count; i++) {
+        cJSON *ap = cJSON_CreateObject();
+        cJSON_AddStringToObject(ap, "ssid", (const char *)records[i].ssid);
+        cJSON_AddNumberToObject(ap, "rssi", records[i].rssi);
+        cJSON_AddNumberToObject(ap, "auth", records[i].authmode);
+        cJSON_AddItemToArray(arr, ap);
+    }
+    char *json = cJSON_PrintUnformatted(root);
+    send_json(r, json ? json : "{\"ok\":true,\"aps\":[]}");
+    free(json);
+    cJSON_Delete(root);
+    return ESP_OK;
+}
+
+static esp_err_t wifi_connect_handler(httpd_req_t *r)
+{
+    if (r->content_len == 0 || r->content_len > WIFI_BODY_MAX) {
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "invalid body length");
+        return ESP_OK;
+    }
+    char body[WIFI_BODY_MAX];
+    if (read_body(r, body, sizeof(body) - 1) != ESP_OK) {
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "failed to read body");
+        return ESP_OK;
+    }
+    cJSON *root = cJSON_Parse(body);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "invalid json");
+        return ESP_OK;
+    }
+    cJSON *jssid = cJSON_GetObjectItem(root, "ssid");
+    cJSON *jpass = cJSON_GetObjectItem(root, "pass");
+    const char *ssid = cJSON_IsString(jssid) ? jssid->valuestring : NULL;
+    const char *pass = cJSON_IsString(jpass) ? jpass->valuestring : "";
+    esp_err_t err = wifi_manager_connect(ssid, pass);
+    cJSON_Delete(root);
+
+    if (err != ESP_OK) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", esp_err_to_name(err));
+        send_json(r, resp);
+    } else {
+        send_json(r, "{\"ok\":true,\"rebooting\":true}");
+    }
+    return ESP_OK;
+}
+
+static esp_err_t wifi_forget_handler(httpd_req_t *r)
+{
+    esp_err_t err = wifi_manager_forget();
+    if (err != ESP_OK) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", esp_err_to_name(err));
+        send_json(r, resp);
+    } else {
+        send_json(r, "{\"ok\":true,\"rebooting\":true}");
+    }
+    return ESP_OK;
+}
+
+static esp_err_t password_post_handler(httpd_req_t *r)
+{
+    if (r->content_len == 0 || r->content_len > WIFI_BODY_MAX) {
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "invalid body length");
+        return ESP_OK;
+    }
+    char body[WIFI_BODY_MAX];
+    if (read_body(r, body, sizeof(body) - 1) != ESP_OK) {
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "failed to read body");
+        return ESP_OK;
+    }
+    cJSON *root = cJSON_Parse(body);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "invalid json");
+        return ESP_OK;
+    }
+    cJSON *jcur = cJSON_GetObjectItem(root, "current");
+    cJSON *jnew = cJSON_GetObjectItem(root, "new");
+    const char *cur = cJSON_IsString(jcur) ? jcur->valuestring : "";
+    const char *new_pw = cJSON_IsString(jnew) ? jnew->valuestring : NULL;
+    esp_err_t err = wifi_manager_set_password(cur, new_pw);
+    cJSON_Delete(root);
+
+    if (err != ESP_OK) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", esp_err_to_name(err));
+        send_json(r, resp);
+    } else {
+        send_json(r, "{\"ok\":true,\"rebooting\":true}");
+    }
+    return ESP_OK;
+}
+
 static void register_handler(const char *uri, httpd_method_t method,
                              esp_err_t (*handler)(httpd_req_t *r))
 {
     httpd_uri_t entry = {
         .uri      = uri,
         .method   = method,
-        .handler  = handler,
-        .user_ctx = NULL,
+        .handler  = auth_gate,
+        .user_ctx = (void *)handler,
     };
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &entry));
 }
 
 void web_server_start(void)
 {
-    ESP_ERROR_CHECK(esp_netif_init());
-    esp_err_t evt_err = esp_event_loop_create_default();
-    if (evt_err != ESP_OK && evt_err != ESP_ERR_INVALID_STATE) {
-        ESP_ERROR_CHECK(evt_err);
-    }
-    esp_netif_create_default_wifi_ap();
-
-    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&wifi_cfg));
-
-    wifi_config_t ap_cfg = {0};
-    strncpy((char *)ap_cfg.ap.ssid, WIFI_AP_SSID, sizeof(ap_cfg.ap.ssid) - 1);
-    ap_cfg.ap.ssid_len = strlen(WIFI_AP_SSID);
-    ap_cfg.ap.channel = 1;
-    ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
-    ap_cfg.ap.max_connection = 4;
-    ap_cfg.ap.beacon_interval = 100;
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
-
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
     hcfg.task_priority = 5;
     hcfg.stack_size = 4096;
-    hcfg.max_uri_handlers = 8;
+    hcfg.max_uri_handlers = 12;
     hcfg.lru_purge_enable = true;
     ESP_ERROR_CHECK(httpd_start(&s_httpd, &hcfg));
 
@@ -205,6 +348,11 @@ void web_server_start(void)
     register_handler("/api/mask", HTTP_GET, mask_get_handler);
     register_handler("/api/upload", HTTP_POST, upload_post_handler);
     register_handler("/api/reset", HTTP_POST, reset_post_handler);
+    register_handler("/api/wifi/scan", HTTP_GET, wifi_scan_handler);
+    register_handler("/api/wifi/connect", HTTP_POST, wifi_connect_handler);
+    register_handler("/api/wifi/forget", HTTP_POST, wifi_forget_handler);
+    register_handler("/api/password", HTTP_POST, password_post_handler);
 
-    ESP_LOGI(TAG, "Config page ready: http://192.168.4.1 (Wi-Fi AP: %s)", WIFI_AP_SSID);
+    ESP_LOGI(TAG, "Web console ready. Mode: %s",
+             wifi_manager_is_ap_mode() ? "Setup AP (WPA2)" : "STA (LAN)");
 }
