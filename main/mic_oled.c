@@ -188,6 +188,16 @@ static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void
     return ESP_OK;
 }
 
+// 整数平方根：用于波形幅度的软压缩，避免中等音量铺不满
+static int isqrt_int(int v)
+{
+    int r = 0;
+    while ((r + 1) * (r + 1) <= v) {
+        r++;
+    }
+    return r;
+}
+
 /**
  * @brief 根据一帧 PCM 计算波形幅度
  * 仅由 i2s_capture_task 调用，更新后通过临界区发布给显示任务。
@@ -209,9 +219,21 @@ static void update_waveform(const int32_t *raw, int n)
         sum += (d < 0) ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
     }
 
-    int h = (n > 0) ? (int)((sum / (uint64_t)n) / cfg.wave_diff_div) - 2 : 0;
+    // 波形运算随扩散效果变化：按该效果需要照亮的总行程调整增益，
+    // 使左→右与中心→左右、自下而上与中心→上下在同一音量下铺满程度一致。
+    const int coverage_q8 = oled_effect_coverage_q8(cfg.effect);
+    const int ref_q8 = (OLED_MASK_H - 1) * 256;
+    int gain_q8 = (coverage_q8 * 256) / ref_q8;
+    if (gain_q8 < 256) gain_q8 = 256;   // 最短 1.0x
+    if (gain_q8 > 512) gain_q8 = 512;   // 最长 2.0x
+    int eff_div = ((int)cfg.wave_diff_div * 256) / gain_q8;
+    if (eff_div < 2) eff_div = 2;
+
+    int h = (n > 0) ? (int)((sum / (uint64_t)n) / eff_div) - 2 : 0;
     if (h > 31) h = 31;
     if (h < 0) h = 0;
+    // 平方根软压缩：静音仍是 0，中等说话音量也能把亮起前沿推到图形边缘
+    h = isqrt_int(h * 31);
 
     portENTER_CRITICAL(&s_wave_mux);
     s_wave_level = (uint8_t)h;
@@ -269,50 +291,6 @@ static const uint8_t s_bayer8[64] = {
     63, 31, 55, 23, 61, 29, 53, 21,
 };
 
-// 当前效果下，距扩散起点的最大距离（Q8，1px = 256）
-static int effect_max_dist_q8(uint8_t effect)
-{
-    switch (effect) {
-    case OLED_EFFECT_BOTTOM_UP:
-    case OLED_EFFECT_TOP_DOWN:
-        return (OLED_MASK_H - 1) * 256;
-    case OLED_EFFECT_LEFT_OUT:
-    case OLED_EFFECT_RIGHT_OUT:
-        return (OLED_MASK_W - 1) * 256;
-    case OLED_EFFECT_CENTER_VERTICAL:
-        return (OLED_MASK_H - 1) * 128;
-    case OLED_EFFECT_CENTER_HORIZONTAL:
-        return (OLED_MASK_W - 1) * 128;
-    case OLED_EFFECT_CENTER_RADIAL:
-    default:
-        // 曼哈顿距离：中心到四角 (39.5 + 29.5) px
-        return ((OLED_MASK_W - 1) + (OLED_MASK_H - 1)) * 128;
-    }
-}
-
-// 当前像素距扩散起点的距离（Q8），0 表示最先亮起
-static int effect_dist_q8(uint8_t effect, int x, int y)
-{
-    switch (effect) {
-    case OLED_EFFECT_BOTTOM_UP:
-        return (OLED_MASK_H - 1 - y) * 256;
-    case OLED_EFFECT_TOP_DOWN:
-        return y * 256;
-    case OLED_EFFECT_LEFT_OUT:
-        return x * 256;
-    case OLED_EFFECT_RIGHT_OUT:
-        return (OLED_MASK_W - 1 - x) * 256;
-    case OLED_EFFECT_CENTER_VERTICAL:
-        return abs(2 * y - (OLED_MASK_H - 1)) * 128;
-    case OLED_EFFECT_CENTER_HORIZONTAL:
-        return abs(2 * x - (OLED_MASK_W - 1)) * 128;
-    case OLED_EFFECT_CENTER_RADIAL:
-    default:
-        return (abs(2 * x - (OLED_MASK_W - 1)) +
-                abs(2 * y - (OLED_MASK_H - 1))) * 128;
-    }
-}
-
 /**
  * @brief 只绘制图形掩模：静音时低亮度常亮，录到声音后按所选扩散效果从起点慢慢变亮
  * 所有像素都受当前掩模（默认 ROG LOGO 或用户上传图片）约束，掩模外不显示任何内容。
@@ -328,9 +306,9 @@ static void draw_logo(void)
     portEXIT_CRITICAL(&s_wave_mux);
 
     const int edge_q8 = (int)cfg.fill_edge * 256;
-    const int max_dist_q8 = effect_max_dist_q8(cfg.effect);
-    // 波形幅度映射到扩散距离（Q8 固定点），快升慢降形成“慢慢变亮/缓缓回落”
-    uint32_t target = ((uint32_t)amp * (max_dist_q8 + edge_q8)) / 31;
+    const int span_q8 = oled_effect_span_q8(cfg.effect);
+    // 波形幅度映射到实际可见行程（Q8 固定点），快升慢降形成“慢慢变亮/缓缓回落”
+    uint32_t target = ((uint32_t)amp * (span_q8 + edge_q8)) / 31;
     static uint32_t s_fill_q8 = 0;
     if (oled_consume_effect_reset()) {
         s_fill_q8 = 0;
@@ -358,7 +336,7 @@ static void draw_logo(void)
             if (ink == 0) {
                 continue;  // 掩模外保持熄灭
             }
-            int fill_q8 = (int)s_fill_q8 - effect_dist_q8(cfg.effect, x, y);
+            int fill_q8 = (int)s_fill_q8 - oled_effect_dist_q8(cfg.effect, x, y);
             if (fill_q8 > edge_q8) fill_q8 = edge_q8;
             if (fill_q8 < 0) fill_q8 = 0;
             int bright = dim + (span * fill_q8) / edge_q8;

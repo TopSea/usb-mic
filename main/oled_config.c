@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
@@ -180,12 +181,21 @@ esp_err_t oled_set_custom_mask(const uint8_t *mask, size_t len)
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_blob(handle, NVS_KEY_MASK, mask, OLED_MASK_SIZE);
+    // NVS 分区仅 24KB，8KB 掩模覆盖写入时新旧块会同时占用页面导致空间不足；
+    // 先删除并提交释放旧块，再写入新掩模。
+    err = nvs_erase_key(handle, NVS_KEY_MASK);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, NVS_KEY_MASK, mask, OLED_MASK_SIZE);
+    }
     if (err == ESP_OK) {
         err = nvs_commit(handle);
     }
     nvs_close(handle);
     if (err != ESP_OK) {
+        ESP_LOGE(TAG, "save custom mask failed: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -229,4 +239,73 @@ const char *oled_effect_name(uint8_t effect)
         return "unknown";
     }
     return s_effect_names[effect];
+}
+
+// 当前像素距扩散起点的距离（Q8，1px = 256），0 表示最先亮起
+int oled_effect_dist_q8(uint8_t effect, int x, int y)
+{
+    switch (effect) {
+    case OLED_EFFECT_BOTTOM_UP:
+        return (OLED_MASK_H - 1 - y) * 256;
+    case OLED_EFFECT_TOP_DOWN:
+        return y * 256;
+    case OLED_EFFECT_LEFT_OUT:
+        return x * 256;
+    case OLED_EFFECT_RIGHT_OUT:
+        return (OLED_MASK_W - 1 - x) * 256;
+    case OLED_EFFECT_CENTER_VERTICAL:
+        return abs(2 * y - (OLED_MASK_H - 1)) * 128;
+    case OLED_EFFECT_CENTER_HORIZONTAL:
+        return abs(2 * x - (OLED_MASK_W - 1)) * 128;
+    case OLED_EFFECT_CENTER_RADIAL:
+    default:
+        return (abs(2 * x - (OLED_MASK_W - 1)) +
+                abs(2 * y - (OLED_MASK_H - 1))) * 128;
+    }
+}
+
+// 当前掩模下该效果的实际最大行程（只统计有内容的像素），按效果与掩模指针缓存
+int oled_effect_span_q8(uint8_t effect)
+{
+    portENTER_CRITICAL(&s_cfg_mux);
+    const uint8_t *active = s_active_mask;
+    portEXIT_CRITICAL(&s_cfg_mux);
+
+    static uint8_t s_cached_effect = 0xFF;
+    static const uint8_t *s_cached_mask = NULL;
+    static int s_cached_span_q8 = 256;
+    if (effect == s_cached_effect && active == s_cached_mask) {
+        return s_cached_span_q8;
+    }
+
+    int max_dist = 0;
+    for (int y = 0; y < OLED_MASK_H; y++) {
+        for (int x = 0; x < OLED_MASK_W; x++) {
+            if (active[y * OLED_MASK_W + x] == 0) {
+                continue;
+            }
+            int d = oled_effect_dist_q8(effect, x, y);
+            if (d > max_dist) {
+                max_dist = d;
+            }
+        }
+    }
+    s_cached_effect = effect;
+    s_cached_mask = active;
+    s_cached_span_q8 = (max_dist > 0) ? max_dist : 256;
+    return s_cached_span_q8;
+}
+
+// 该效果需要照亮的总行程：中心向两侧同时扩散，总覆盖是单侧行程的两倍
+int oled_effect_coverage_q8(uint8_t effect)
+{
+    int span = oled_effect_span_q8(effect);
+    switch (effect) {
+    case OLED_EFFECT_CENTER_VERTICAL:
+    case OLED_EFFECT_CENTER_HORIZONTAL:
+    case OLED_EFFECT_CENTER_RADIAL:
+        return span * 2;
+    default:
+        return span;
+    }
 }

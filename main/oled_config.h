@@ -42,4 +42,9 @@ void oled_reset_defaults(void);
 bool oled_consume_effect_reset(void);
 const char *oled_effect_name(uint8_t effect);
 
+// 扩散距离与当前掩模下的实际行程（Q8，1px = 256），供波形运算与显示共用
+int oled_effect_dist_q8(uint8_t effect, int x, int y);
+int oled_effect_span_q8(uint8_t effect);
+int oled_effect_coverage_q8(uint8_t effect);
+
 #endif // OLED_CONFIG_H

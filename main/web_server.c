@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "esp_wifi.h"
@@ -137,7 +138,14 @@ static esp_err_t upload_post_handler(httpd_req_t *r)
         return ESP_OK;
     }
     esp_err_t err = oled_set_custom_mask(s_upload_buf, OLED_MASK_SIZE);
-    send_json(r, err == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false}");
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "upload rejected: %s", esp_err_to_name(err));
+        char body[96];
+        snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\"}", esp_err_to_name(err));
+        send_json(r, body);
+    } else {
+        send_json(r, "{\"ok\":true}");
+    }
     return ESP_OK;
 }
 
