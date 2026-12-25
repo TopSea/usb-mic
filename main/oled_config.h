@@ -6,8 +6,9 @@
 #include <stddef.h>
 #include "esp_err.h"
 
-#define OLED_MASK_W         80
-#define OLED_MASK_H         60
+// 掩模与 OLED 全屏 128x64 一一对应，默认 ROG LOGO 居中放置在其中（80x60）
+#define OLED_MASK_W         128
+#define OLED_MASK_H         64
 #define OLED_MASK_SIZE      (OLED_MASK_W * OLED_MASK_H)
 
 // 扩散/波形效果列表（网页端顺序与此一致）

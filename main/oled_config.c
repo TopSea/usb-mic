@@ -43,9 +43,20 @@ static oled_config_t s_cfg = {
     .effect          = OLED_EFFECT_BOTTOM_UP,
     .use_custom_mask = 0,
 };
+static uint8_t s_default_mask[OLED_MASK_SIZE];
 static uint8_t s_custom_mask[OLED_MASK_SIZE];
-static const uint8_t *s_active_mask = rog_logo_ink;
+static const uint8_t *s_active_mask = s_default_mask;
 static volatile bool s_effect_reset = false;
+
+// 把默认 ROG LOGO（80x60）居中铺到 128x64 全屏掩模中，其余像素为 0
+static void build_default_mask(void)
+{
+    memset(s_default_mask, 0, sizeof(s_default_mask));
+    for (int y = 0; y < ROG_LOGO_H; y++) {
+        memcpy(&s_default_mask[(ROG_LOGO_Y + y) * OLED_MASK_W + ROG_LOGO_X],
+               &rog_logo_ink[y * ROG_LOGO_W], ROG_LOGO_W);
+    }
+}
 
 static void clamp_config(oled_config_t *cfg)
 {
@@ -78,6 +89,8 @@ static esp_err_t nvs_save_config(const oled_config_t *cfg)
 
 void oled_config_init(void)
 {
+    build_default_mask();
+
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -108,7 +121,7 @@ void oled_config_init(void)
         } else {
             portENTER_CRITICAL(&s_cfg_mux);
             s_cfg.use_custom_mask = 0;
-            s_active_mask = rog_logo_ink;
+            s_active_mask = s_default_mask;
             portEXIT_CRITICAL(&s_cfg_mux);
         }
         nvs_close(handle);
@@ -146,7 +159,7 @@ esp_err_t oled_config_set(const oled_config_t *cfg)
     bool mask_changed = (next.use_custom_mask != s_cfg.use_custom_mask);
     s_cfg = next;
     if (mask_changed) {
-        s_active_mask = next.use_custom_mask ? s_custom_mask : rog_logo_ink;
+        s_active_mask = next.use_custom_mask ? s_custom_mask : s_default_mask;
     }
     portEXIT_CRITICAL(&s_cfg_mux);
 
@@ -198,7 +211,7 @@ void oled_reset_defaults(void)
 
     portENTER_CRITICAL(&s_cfg_mux);
     s_cfg = s_default_cfg;
-    s_active_mask = rog_logo_ink;
+    s_active_mask = s_default_mask;
     portEXIT_CRITICAL(&s_cfg_mux);
     s_effect_reset = true;
 }

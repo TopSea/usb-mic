@@ -12,7 +12,6 @@
 #include "u8g2.h"
 #include "esp_log.h"
 #include "usb_device_uac.h"
-#include "rog_logo.h"
 #include "oled_config.h"
 #include "web_server.h"
 
@@ -351,8 +350,8 @@ static void draw_logo(void)
     for (int y = 0; y < OLED_MASK_H; y++) {
         const uint8_t *ink_row = &mask[y * OLED_MASK_W];
         const uint8_t *bayer_row = &s_bayer8[(y & 7) * 8];
-        const int page_base = ((ROG_LOGO_Y + y) >> 3) * 128;
-        const uint8_t bit = (uint8_t)(1U << ((ROG_LOGO_Y + y) & 7));
+        const int page_base = (y >> 3) * 128;
+        const uint8_t bit = (uint8_t)(1U << (y & 7));
 
         for (int x = 0; x < OLED_MASK_W; x++) {
             uint8_t ink = ink_row[x];
@@ -368,7 +367,7 @@ static void draw_logo(void)
             if (((bright * ink) >> 8) <= threshold) {
                 continue;
             }
-            fb[page_base + ROG_LOGO_X + x] |= bit;
+            fb[page_base + x] |= bit;
         }
     }
 
